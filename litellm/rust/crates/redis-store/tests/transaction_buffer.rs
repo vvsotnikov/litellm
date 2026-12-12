@@ -242,3 +242,41 @@ async fn a_redis_that_is_down_fails_every_push_and_pop() {
         "{pushed:?} {pushed_all:?} {trimmed:?} {popped:?} {popped_all:?}"
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_drain_keeps_what_its_working_queues_gave_up_when_another_queue_fails(
+    #[values(Redis::Standalone, Redis::BeforeSeven)] redis: Redis,
+) {
+    let deployment = start(redis).await;
+    let raw = connect(&deployment);
+    let buffer = TransactionBuffer::new(connect(&deployment));
+    let takes = [
+        (Queue::Balances, 2),
+        (Queue::DailyUser, 2),
+        (Queue::DailyTeam, 2),
+    ];
+    raw.send(commands::set(
+        "litellm_daily_spend_update_buffer",
+        "wrong type",
+        Duration::from_secs(90),
+    ))
+    .await
+    .unwrap();
+    buffer
+        .push_all(&[
+            (Queue::Balances, values(&["charge"])),
+            (Queue::DailyTeam, values(&["request"])),
+        ])
+        .await
+        .unwrap();
+
+    let kept = buffer.pop_all(&takes).await;
+    let nothing_left = buffer.pop_all(&takes).await;
+
+    assert_eq!(
+        kept.unwrap(),
+        vec![values(&["charge"]), values(&[]), values(&["request"])]
+    );
+    assert!(nothing_left.is_err(), "{nothing_left:?}");
+}

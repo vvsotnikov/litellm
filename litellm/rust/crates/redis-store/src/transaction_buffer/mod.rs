@@ -4,14 +4,36 @@
 //! what the `RedisCache` method the proxy called for it sent.
 
 mod keys;
+mod types;
 
 use std::time::Duration;
 
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use litellm_redis_client::{Declared, Feature, RedisBatch, RedisClient, commands};
 
 use crate::Error;
 pub use keys::Queue;
+pub use types::{GatewayCount, RequestErrorCount};
+
+pub const MAX_PARKED_ROWS: usize = 100_000;
+
+/// What a pipelined drain took from one queue, and the failure that cut it short.
+type Taken = (Vec<String>, Option<Error>);
+
+/// The values of a drain some of whose queues failed are already out of Redis, so they are kept
+/// and the failed queues read as empty. A drain that took nothing fails as its first failure.
+fn retained(taken: Vec<Taken>) -> Result<Vec<Vec<String>>, Error> {
+    let took_any = taken.iter().any(|(values, _)| !values.is_empty());
+    let (values, failures): (Vec<_>, Vec<_>) = taken.into_iter().unzip();
+    match failures.into_iter().flatten().next() {
+        Some(error) if took_any => {
+            tracing::error!(%error, "Redis spend drain kept the successful pops after a list command failed");
+            Ok(values)
+        }
+        Some(error) => Err(error),
+        None => Ok(values),
+    }
+}
 
 fn texts(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<String> {
     values
@@ -24,11 +46,30 @@ fn texts(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<String> {
 #[derive(Clone)]
 pub struct TransactionBuffer {
     client: RedisClient,
+    max_len: usize,
+    ttl: Duration,
 }
 
 impl TransactionBuffer {
     pub fn new(client: RedisClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            max_len: 10_000,
+            ttl: Duration::from_secs(86_400),
+        }
+    }
+
+    pub fn with_limits(self, max_len: usize, ttl: Duration) -> Self {
+        Self {
+            max_len,
+            ttl,
+            ..self
+        }
+    }
+
+    pub async fn park_spend_logs(&self, values: &[String]) -> Result<usize, Error> {
+        self.push_bounded(Queue::SpendLogs, values, MAX_PARKED_ROWS, self.ttl)
+            .await
     }
 
     /// `async_rpush`: appends `values` to `queue`, answering its length.
@@ -120,8 +161,37 @@ impl TransactionBuffer {
         }
     }
 
+    pub async fn gateway_counts(&self, rows: &[GatewayCount]) -> Result<(), Error> {
+        self.snapshot(Queue::GatewayRequests, rows).await
+    }
+
+    pub async fn request_errors(&self, rows: &[RequestErrorCount]) -> Result<(), Error> {
+        self.snapshot(Queue::RequestErrors, rows).await
+    }
+
+    async fn snapshot<T: serde::Serialize>(&self, queue: Queue, rows: &[T]) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let entry = serde_json::to_string(rows)
+            .map_err(|_| commands::unexpected_reply("invalid transaction snapshot"))?;
+        let size = self
+            .push_bounded(queue, &[entry], self.max_len, self.ttl)
+            .await?;
+        if self.max_len > 0 && size > self.max_len {
+            tracing::warn!(
+                ?queue,
+                cap = self.max_len,
+                dropped = size - self.max_len,
+                "Redis transaction buffer exceeded its cap"
+            );
+        }
+        Ok(())
+    }
+
     /// `async_lpop_pipeline`: takes up to each queue's count of its oldest values in one
-    /// pipeline, answered in the order given.
+    /// pipeline, answered in the order given. A queue whose pop failed reads as empty when
+    /// another queue gave up values.
     pub async fn pop_all(&self, takes: &[(Queue, usize)]) -> Result<Vec<Vec<String>>, Error> {
         let by_count = self.client.supports(Feature::CountedListPop).await?;
         let batch = RedisBatch::pipelined(self.client.clone());
@@ -132,8 +202,16 @@ impl TransactionBuffer {
                     .map(|(queue, count)| batch.add(commands::lpop_count((*queue).into(), *count)))
                     .collect();
                 batch.flush().await;
-                let popped = try_join_all(declared.into_iter().map(Declared::resolve)).await?;
-                Ok(popped.into_iter().map(texts).collect())
+                let popped = join_all(declared.into_iter().map(Declared::resolve)).await;
+                retained(
+                    popped
+                        .into_iter()
+                        .map(|queue| match queue {
+                            Ok(values) => (texts(values), None),
+                            Err(error) => (Vec::new(), Some(error.into())),
+                        })
+                        .collect(),
+                )
             }
             false => {
                 let declared: Vec<Vec<_>> = takes
@@ -145,11 +223,17 @@ impl TransactionBuffer {
                     })
                     .collect();
                 batch.flush().await;
-                try_join_all(declared.into_iter().map(|singles| async {
-                    let popped = try_join_all(singles.into_iter().map(Declared::resolve)).await?;
-                    Ok(texts(popped.into_iter().flatten()))
+                let popped = join_all(declared.into_iter().map(|singles| async {
+                    let popped = join_all(singles.into_iter().map(Declared::resolve)).await;
+                    let (values, failures): (Vec<_>, Vec<_>) =
+                        popped.into_iter().partition(Result::is_ok);
+                    (
+                        texts(values.into_iter().filter_map(Result::ok).flatten()),
+                        failures.into_iter().find_map(Result::err).map(Error::from),
+                    )
                 }))
-                .await
+                .await;
+                retained(popped)
             }
         }
     }
